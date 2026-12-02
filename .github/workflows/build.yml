@@ -18,11 +18,9 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Generate Android Project & Convert Icon
         run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
           sudo apt-get update && sudo apt-get install -y imagemagick
           mkdir -p app/src/main/assets
           mkdir -p app/src/main/java/ru/lumiinteractive/lumijump
@@ -34,6 +32,8 @@ jobs:
             convert icon.jpg -resize 512x512 app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
           elif [ -f "icon.png" ]; then
             convert icon.png -resize 512x512 app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+          else
+            convert -size 512x512 xc:"#0F1026" app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
           fi
 
           cat << 'EOF' > settings.gradle
