@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
     <title>Луми: Прыжок в Небо</title>
-    <!-- Official VK Bridge SDK with safe fallback for local preview -->
+    <!-- Official VK Bridge SDK with safe fallback for local preview & native WebView -->
     <script src="https://unpkg.com/@vkontakte/vk-bridge/dist/browser.min.js" onerror="window.__vkBridgeLoadFailed = true;"></script>
     <style>
         /* ==========================================================================
@@ -1852,7 +1852,7 @@ const soundManager = new SoundManager();
 
 /**
  * ============================================================================
- * 4. OFFICIAL VK BRIDGE SDK WRAPPER (ADS, STORAGE, SHARE & HAPTICS)
+ * 4. HYBRID AD & PLATFORM BRIDGE (window.AppBridge + VK BRIDGE FALLBACK)
  * ============================================================================
  */
 const VKBridgeWrapper = {
@@ -1860,6 +1860,18 @@ const VKBridgeWrapper = {
     isVKEnv: false,
     adInProgress: false,
     lastInterstitialTime: 0,
+
+    // External window.AppBridge Ad State
+    pendingAdType: null,          // 'interstitial' | 'rewarded' | null
+    pendingRewardType: null,      // 'revive' | 'double_coins' | 'shop_coins' | null
+    pendingRewardCallback: null,
+    pendingCloseCallback: null,
+    pendingRewardSound: null,     // Deferred chime played once audio unmutes
+    rewardEarned: false,
+
+    hasAppBridge() {
+        return typeof window.AppBridge !== 'undefined' && window.AppBridge !== null;
+    },
 
     initSDK() {
         if (window.vkBridge && !window.__vkBridgeLoadFailed) {
@@ -1960,8 +1972,37 @@ const VKBridgeWrapper = {
         }
     },
 
-    showRewardedAd(onRewardCallback) {
+    showRewardedAd(rewardTypeOrCb, maybeCallback) {
         if (this.adInProgress) return;
+
+        let rewardType = 'generic';
+        let onRewardCallback = maybeCallback;
+        if (typeof rewardTypeOrCb === 'function') {
+            onRewardCallback = rewardTypeOrCb;
+        } else {
+            rewardType = rewardTypeOrCb || 'generic';
+        }
+
+        // 1. External AppBridge Priority (Native Host Wrapper)
+        if (this.hasAppBridge() && typeof window.AppBridge.showRewarded === 'function') {
+            this.adInProgress = true;
+            this.pendingAdType = 'rewarded';
+            this.pendingRewardType = rewardType;
+            this.pendingRewardCallback = onRewardCallback;
+            this.pendingCloseCallback = null;
+            this.pendingRewardSound = null;
+            this.rewardEarned = false;
+            soundManager.setAdMuted(true);
+
+            try {
+                window.AppBridge.showRewarded();
+            } catch (e) {
+                window.onAppAdClosed();
+            }
+            return;
+        }
+
+        // 2. Existing VK Bridge & Local Preview Fallback
         this.adInProgress = true;
         soundManager.setAdMuted(true);
 
@@ -1996,7 +2037,26 @@ const VKBridgeWrapper = {
             return;
         }
 
-        // Outside VK Mini Apps: silently continue without any overlay
+        // 1. External AppBridge Priority (Native Host Wrapper)
+        if (this.hasAppBridge() && typeof window.AppBridge.showFullscreen === 'function') {
+            this.adInProgress = true;
+            this.pendingAdType = 'interstitial';
+            this.pendingRewardType = null;
+            this.pendingRewardCallback = null;
+            this.pendingCloseCallback = onCloseCallback;
+            this.pendingRewardSound = null;
+            this.rewardEarned = false;
+            soundManager.setAdMuted(true);
+
+            try {
+                window.AppBridge.showFullscreen();
+            } catch (e) {
+                window.onAppAdClosed();
+            }
+            return;
+        }
+
+        // 2. Existing VK Bridge Logic (Outside VK Mini Apps: silently continue)
         if (!this.bridge || !this.isVKEnv) {
             if (typeof onCloseCallback === 'function') onCloseCallback();
             return;
@@ -2030,6 +2090,62 @@ const VKBridgeWrapper = {
         } else {
             if (typeof onComplete === 'function') onComplete();
         }
+    }
+};
+
+/**
+ * Global Callbacks for External `window.AppBridge`
+ * - `window.onAppAdRewarded`: Grants the memorized reward (revive / double_coins / shop_coins)
+ * - `window.onAppAdClosed`: Restores audio, resumes game loop, and runs post-close action
+ */
+window.onAppAdRewarded = function () {
+    if (VKBridgeWrapper.rewardEarned) return;
+
+    const rewardType = VKBridgeWrapper.pendingRewardType;
+    const rewardCb = VKBridgeWrapper.pendingRewardCallback;
+    if (!rewardType && typeof rewardCb !== 'function') return;
+
+    VKBridgeWrapper.rewardEarned = true;
+    VKBridgeWrapper.pendingRewardType = null;
+    VKBridgeWrapper.pendingRewardCallback = null;
+
+    // Remember reward sound if ad is still open and audio is muted
+    if (VKBridgeWrapper.adInProgress) {
+        VKBridgeWrapper.pendingRewardSound = rewardType === 'revive' ? 'dash' : 'cash';
+    }
+
+    if (typeof rewardCb === 'function') {
+        rewardCb();
+    }
+};
+
+window.onAppAdClosed = function () {
+    const adType = VKBridgeWrapper.pendingAdType;
+    const closeCb = VKBridgeWrapper.pendingCloseCallback;
+    const deferredSound = VKBridgeWrapper.pendingRewardSound;
+
+    if (adType === 'interstitial') {
+        VKBridgeWrapper.lastInterstitialTime = Date.now();
+    }
+
+    VKBridgeWrapper.adInProgress = false;
+    VKBridgeWrapper.pendingAdType = null;
+    VKBridgeWrapper.pendingCloseCallback = null;
+    VKBridgeWrapper.pendingRewardSound = null;
+
+    // Restore Web Audio and reset delta-time clock to prevent physics jump
+    soundManager.setAdMuted(false);
+    lastFrameTime = performance.now();
+
+    if (deferredSound) {
+        setTimeout(() => {
+            if (deferredSound === 'dash') soundManager.playStarDash();
+            else soundManager.playCash();
+        }, 60);
+    }
+
+    if (typeof closeCb === 'function') {
+        closeCb();
     }
 };
 
@@ -3701,7 +3817,7 @@ function triggerGameOver() {
 function handleReviveClick() {
     if (hasRevivedThisRun || VKBridgeWrapper.adInProgress) return;
     soundManager.initContext();
-    VKBridgeWrapper.showRewardedAd(() => {
+    VKBridgeWrapper.showRewardedAd('revive', () => {
         revivePlayer();
     });
 }
@@ -3709,7 +3825,7 @@ function handleReviveClick() {
 function handleDoubleCoinsClick() {
     if (hasDoubledRunCoins || runCoins <= 0 || VKBridgeWrapper.adInProgress) return;
     soundManager.initContext();
-    VKBridgeWrapper.showRewardedAd(() => {
+    VKBridgeWrapper.showRewardedAd('double_coins', () => {
         hasDoubledRunCoins = true;
         SaveData.coins += runCoins;
         runCoins *= 2;
@@ -3725,7 +3841,7 @@ function handleDoubleCoinsClick() {
 function handleShopAdCoinsClick() {
     if (VKBridgeWrapper.adInProgress || getShopAdRemainingMs() > 0) return;
     soundManager.initContext();
-    VKBridgeWrapper.showRewardedAd(() => {
+    VKBridgeWrapper.showRewardedAd('shop_coins', () => {
         recordShopAdClaimed();
         SaveData.coins += SHOP_AD_REWARD_COINS;
         persistProgress();
